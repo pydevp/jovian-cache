@@ -1,0 +1,100 @@
+name: build
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      nixpkgs_rev:
+        description: "nixpkgs revision (blank = lock / daily update)"
+        required: false
+      jovian_rev:
+        description: "Jovian-NixOS revision (blank = lock / daily update)"
+        required: false
+  push:
+    branches: [main]
+    paths: [flake.nix, flake.lock, .github/workflows/build.yml]
+
+permissions:
+  contents: write # commit the updated flake.lock
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  # Prebuilt dlpipe-nix-cache, fetched from the cache itself (no build needed).
+  DLPIPE_NIX_CACHE: /nix/store/jixxiabkfy9flcilks2dfw5jh9scdlz4-dlpipe-nix-cache-0.1.0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
+            extra-substituters = https://nix-cache.zerotwoz.workers.dev
+            extra-trusted-public-keys = cf-1:+CEN6JFlhkUb7IxQffgqa+uK8IT29oE/RIIzYOBONwI=
+
+      - name: Fetch dlpipe-nix-cache
+        run: nix build --no-link "$DLPIPE_NIX_CACHE"
+
+      # Everything that is new in the store from here on gets pushed at the end.
+      - name: Snapshot store
+        run: nix path-info --all | sort > "$RUNNER_TEMP/store-before"
+
+      - name: Update flake.lock
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.nixpkgs_rev == '' && inputs.jovian_rev == '')
+        run: nix flake update
+
+      - name: Build
+        env:
+          NIXPKGS_REV: ${{ inputs.nixpkgs_rev }}
+          JOVIAN_REV: ${{ inputs.jovian_rev }}
+        run: |
+          args=()
+          [ -n "$NIXPKGS_REV" ] && args+=(--override-input nixpkgs "github:NixOS/nixpkgs/$NIXPKGS_REV")
+          [ -n "$JOVIAN_REV" ]  && args+=(--override-input jovian-nixos "github:Jovian-Experiments/Jovian-NixOS/$JOVIAN_REV")
+          nix flake metadata "${args[@]}"
+          # --keep-going: one broken package should not stop the rest from
+          # being built and cached.
+          nix build .#default --keep-going --print-build-logs --no-link "${args[@]}"
+
+      # Runs even if the build failed, so whatever did build is cached.
+      # Paths cache.nixos.org (or our cache) already has are skipped.
+      - name: Push to the Nix cache
+        if: ${{ !cancelled() }}
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          NIX_SIGNING_KEY: ${{ secrets.NIX_SIGNING_KEY }}
+          DLPIPE_PLAIN: "1"
+          DLPIPE_D1: dlpipe-nix-cache
+          DLPIPE_WORKER_PREFIX: nixc-
+          DLPIPE_WORKERS: "24"
+          DLPIPE_SPOOL: ${{ runner.temp }}/dlpipe-spool
+          DLPIPE_DB: ${{ runner.temp }}/dlpipe-unused.sqlite
+        run: |
+          set -euo pipefail
+          nix path-info --all | sort > "$RUNNER_TEMP/store-after"
+          mapfile -t paths < <(comm -13 "$RUNNER_TEMP/store-before" "$RUNNER_TEMP/store-after" | grep -v '\.drv$' || true)
+          echo "${#paths[@]} new store paths"
+          [ "${#paths[@]}" -eq 0 ] && exit 0
+          key="$RUNNER_TEMP/nix-signing-key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$NIX_SIGNING_KEY" > "$key")
+          "$DLPIPE_NIX_CACHE/bin/dlpipe-nix-cache" push --report --secret-key-file "$key" "${paths[@]}"
+
+      - name: Commit flake.lock
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.nixpkgs_rev == '' && inputs.jovian_rev == '')
+        run: |
+          git diff --quiet flake.lock && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "flake.lock: update" flake.lock
+          git push
