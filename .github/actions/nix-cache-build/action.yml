@@ -1,0 +1,117 @@
+name: dlpipe Nix cache build
+description: >-
+  Build flake outputs with a dlpipe Nix cache as a substituter, then push to that cache only the
+  paths the build had to build itself (what neither the cache nor cache.nixos.org had). Pushes
+  after a partly failed build too, so a rerun picks up where it stopped. Without a signing key
+  (e.g. a pull request from a fork) it only builds.
+inputs:
+  installables:
+    description: Flake installables to build, whitespace-separated.
+    default: .#default
+  build-args:
+    description: Extra arguments for nix build (e.g. --override-input nixpkgs github:NixOS/nixpkgs/<rev>).
+    default: ""
+  cache-url:
+    description: The cache's public URL (from `dlpipe-nix-cache deploy-front`). Empty builds without pulling.
+    default: ""
+  cache-public-key:
+    description: The cache's public signing key (nix key convert-secret-to-public < cache.sec).
+    default: ""
+  install-nix:
+    description: >-
+      Install Nix with cachix/install-nix-action. Set to false when Nix is already installed; the
+      cache is then passed with --option, which the daemon honours only for trusted users.
+    default: "true"
+  signing-key:
+    description: Nix secret signing key, from a secret. Empty skips the push.
+    default: ""
+  cloudflare-account-id:
+    description: Cloudflare account id (needed to push).
+    default: ""
+  cloudflare-api-token:
+    description: API token with "Workers Scripts - Edit" and "D1 - Edit" (needed to push).
+    default: ""
+  d1-database:
+    description: D1 database holding the index.
+    default: dlpipe-nix-cache
+  worker-prefix:
+    description: Fleet worker name prefix (see nix-cache-push).
+    default: nixc-
+  workers:
+    description: Number of workers in the fleet.
+    default: "24"
+  max-assets:
+    description: Assets per worker version (20000 on Free, 100000 on Paid).
+    default: "20000"
+  public-base:
+    description: Base URL of a worker's assets, {worker} standing for its name (default workers.dev).
+    default: ""
+  max-parts:
+    description: Parts per NAR at most.
+    default: "45"
+  upstream:
+    description: Skip paths this cache already serves; empty pushes whole closures.
+    default: https://cache.nixos.org
+  dlpipe:
+    description: Flake reference to take dlpipe-nix-cache from (default the ref this action was used at).
+    default: ""
+outputs:
+  out-paths:
+    description: The built installables' output paths, space-separated (empty if the build failed).
+    value: ${{ steps.build.outputs.out-paths }}
+  built-paths:
+    description: How many store paths the build had to build (and so were pushed).
+    value: ${{ steps.build.outputs.built }}
+runs:
+  using: composite
+  steps:
+    # Pull: the dlpipe cache as a substituter. Nix checks every path against the public key.
+    - name: Install Nix
+      if: inputs.install-nix == 'true'
+      uses: cachix/install-nix-action@v31
+      with:
+        extra_nix_config: |
+          max-jobs = auto
+          extra-substituters = ${{ inputs.cache-url }}
+          extra-trusted-public-keys = ${{ inputs.cache-public-key }}
+
+    - name: Build
+      id: build
+      shell: bash
+      env:
+        INSTALLABLES: ${{ inputs.installables }}
+        BUILD_ARGS: ${{ inputs.build-args }}
+        CACHE_URL: ${{ inputs.cache-url }}
+        CACHE_KEY: ${{ inputs.cache-public-key }}
+        INSTALL_NIX: ${{ inputs.install-nix }}
+      run: bash "$GITHUB_ACTION_PATH/build.sh"
+
+    - name: Push what was built
+      if: ${{ !cancelled() && steps.build.outputs.built != '' && steps.build.outputs.built != '0' && inputs.signing-key != '' }}
+      shell: bash
+      env:
+        CF_ACCOUNT_ID: ${{ inputs.cloudflare-account-id }}
+        CF_API_TOKEN: ${{ inputs.cloudflare-api-token }}
+        DLPIPE_PLAIN: "1"
+        DLPIPE_D1: ${{ inputs.d1-database }}
+        DLPIPE_WORKER_PREFIX: ${{ inputs.worker-prefix }}
+        DLPIPE_WORKERS: ${{ inputs.workers }}
+        DLPIPE_MAX_ASSETS: ${{ inputs.max-assets }}
+        DLPIPE_PUBLIC_BASE: ${{ inputs.public-base }}
+        DLPIPE_NIX_MAX_PARTS: ${{ inputs.max-parts }}
+        DLPIPE_SPOOL: ${{ runner.temp }}/dlpipe-spool
+        NIX_SIGNING_KEY: ${{ inputs.signing-key }}
+        PUSH_PATHS: ""
+        PATHS_FILE: ${{ runner.temp }}/dlpipe-built-paths
+        UPSTREAM: ${{ inputs.upstream }}
+        DLPIPE_FLAKE: ${{ inputs.dlpipe }}
+        ACTION_REPO: ${{ github.action_repository }}
+        ACTION_REF: ${{ github.action_ref }}
+      run: bash "$GITHUB_ACTION_PATH/../nix-cache-push/push.sh"
+
+    - name: Fail if the build failed
+      if: steps.build.outputs.status != '0'
+      shell: bash
+      run: |
+        echo "nix build failed (exit ${{ steps.build.outputs.status }})"
+        exit 1
